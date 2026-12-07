@@ -8,7 +8,7 @@
 # re-scaffolding, or by copying the current source from
 #   vivarium-collective/viva-template/template/.github/workflows/<template>
 # template: workspace-ci.yml.j2
-# sha256: fe8c8f03b54507d76509e9c29e8d6e98ff5d35458278b85bb275df437162ede6
+# sha256: 7e7b36f278f2773ee7e44bae4bf9dd43a3f72780d3bd664d72ad65a42eba0e4e
 # <<< viva-template-provenance <<<
 
 name: workspace-ci
@@ -146,6 +146,22 @@ jobs:
           else
             echo "vivarium-workbench gen-readme unavailable (older pin) — skipping README freshness check."
           fi
+      - name: Require README read-only workbench link (blocking)
+        run: |
+          # gen-readme fills a prominent link to the published read-only workbench
+          # (URL derived from the git remote). A workspace that is on GitHub but
+          # whose README has NO such link means `gen-readme` was never run after the
+          # remote was linked — a one-time, reader-facing miss (distinct from the
+          # cosmetic table drift above, which stays a non-blocking warning).
+          # This is the single BLOCKING README check: it fails until the workbench
+          # link exists, so no workspace ships without it. Refresh with:
+          #   vivarium-workbench gen-readme --workspace .
+          if grep -qiE 'github\.io/.+/(workbench|dashboard)/' README.md; then
+            echo "read-only workbench link present."
+          else
+            echo "::error title=Missing read-only workbench link::README has no published read-only workbench link. Run 'vivarium-workbench gen-readme --workspace .' (after the GitHub remote is linked) and commit the result."
+            exit 1
+          fi
       - name: Check generated workflows are fresh vs viva-template
         run: |
           # Every workflow scaffolded from viva-template carries a provenance
@@ -175,11 +191,9 @@ jobs:
           # opening it. That guard already lives in the deploy — but the deploy
           # runs AFTER merge, so a study-render break reaches the live site
           # before anyone sees it. Run the SAME snapshot build here, as a
-          # required PR gate, so the break is caught before merge. Mirror the
-          # deploy's vivarium-workbench@main install so the gate tests exactly
-          # what will deploy.
+          # required PR gate, so the break is caught before merge, testing the
+          # same published vivarium-workbench the deploy uses.
           source .venv/bin/activate
-          uv pip install --reinstall-package vivarium-workbench "vivarium-workbench @ git+https://github.com/vivarium-collective/vivarium-workbench.git@main"
           if vivarium-workbench-publish --help >/dev/null 2>&1; then
             # A non-zero exit here means "the snapshot would 404 on opening one
             # or more studies" — fail the PR rather than the live site.
