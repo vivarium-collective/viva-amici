@@ -8,7 +8,7 @@
 # re-scaffolding, or by copying the current source from
 #   vivarium-collective/viva-template/template/.github/workflows/<template>
 # template: workspace-ci.yml.j2
-# sha256: 52ead54beab61f232c36ba4c7854c5331f1a829cf39a08299ba412887e73ee12
+# sha256: 563d3cad2b4ade32d2027d6e05142abc4e8b1b52c641e9136540110e52526a66
 # <<< viva-template-provenance <<<
 
 name: workspace-ci
@@ -160,10 +160,34 @@ jobs:
           # link: the shared-shell entry (vivaworkbench.org/app/?data=... for a
           # subpath repo, vivaworkbench.org/?ws=<repo> for a hub repo) and the
           # <repo>.vivaworkbench.org hub bundle all count as a published link.
-          if grep -qiE 'github\.io/.+/(workbench|dashboard)/|vivaworkbench\.org' README.md; then
-            echo "read-only workbench link present."
-          else
+          if ! grep -qiE 'github\.io/.+/(workbench|dashboard)/|vivaworkbench\.org' README.md; then
             echo "::error title=Missing read-only workbench link::README has no published read-only workbench link. Run 'vivarium-workbench gen-readme --workspace .' (after the GitHub remote is linked) and commit the result."
+            exit 1
+          fi
+          echo "read-only workbench link present."
+          # A HUB workspace must link the vivaworkbench.org/?ws= (or
+          # <repo>.vivaworkbench.org) form. The legacy github.io/<repo>/workbench
+          # subpath 301-redirects to a dead /workbench path once the repo serves
+          # from its custom domain, so the directory card dead-ends in
+          # "Failed to load … TypeError: Load failed". A stale README (gen-readme
+          # not re-run after the hub migration) keeps the old ?data=…github.io/
+          # <repo>/workbench link and the presence check above still passes — this
+          # guard catches it. Reuse the generator's OWN hub detection
+          # (gen_readme.hub_enabled) so this gate and gen-readme can never
+          # disagree. If the import is unavailable the guard is skipped (not
+          # failed) but with a VISIBLE ::warning:: — every workspace has
+          # vivarium-workbench as a dep, so a skip means an older pin or a moved
+          # symbol, and a future refactor must not silently drop this protection.
+          # (The github.io base is URL-encoded in the ?data= form, so match both
+          # '/' and '%2F'.)
+          source .venv/bin/activate 2>/dev/null || true
+          IS_HUB=$(python -c "from vivarium_workbench.gen_readme import hub_enabled; print(1 if hub_enabled('.') else 0)" 2>/dev/null)
+          if [ -z "$IS_HUB" ]; then
+            echo "::warning title=Hub README check skipped::Could not import vivarium_workbench.gen_readme.hub_enabled (older pin, or the symbol moved) — the stale-hub-link guard did NOT run."
+            IS_HUB=0
+          fi
+          if [ "$IS_HUB" = "1" ] && grep -qiE 'github\.io(/|%2[fF])[^ )"]{0,100}(/|%2[fF])workbench' README.md; then
+            echo "::error title=Stale hub README link::This hub workspace's README links the github.io/<repo>/workbench subpath, which 301-redirects to a dead path under the custom domain (\"Load failed\"). Run 'vivarium-workbench gen-readme --workspace .' to emit the vivaworkbench.org/?ws= form and commit."
             exit 1
           fi
       - name: Check generated workflows are fresh vs viva-template
