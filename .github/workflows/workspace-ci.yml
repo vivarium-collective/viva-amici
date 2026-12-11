@@ -8,18 +8,29 @@
 # re-scaffolding, or by copying the current source from
 #   vivarium-collective/viva-template/template/.github/workflows/<template>
 # template: workspace-ci.yml.j2
-# sha256: 9868322cd94ebfd884121d0074c344cbbc121c3e3e921de1a59c164286e1fc8e
+# sha256: 9e10be08d6b6b82feda59e86082be5fb5ce017e875b2126529df36db091f3724
 # <<< viva-template-provenance <<<
 
 name: workspace-ci
 
+# Thin CALLER stub. The shared CI logic lives in viva-template's reusable
+# workflow (.github/workflows/workspace-ci-reusable.yml); this file only wires
+# the triggers and calls it pinned to @v1. A change to the shared CI logic lands
+# upstream and reaches every workspace on the next `v1` tag move — WITHOUT
+# editing, re-stamping, or opening a sync PR in this repo. This stub changes only
+# when the call CONTRACT (its inputs) changes, which is rare.
+#
+# Local customization is declarative: a workspace that needs a simulator system
+# dependency sets `apt-packages` / `brew-packages` below (its only local edit) —
+# replacing the old `# >>> workspace-local >>>` step-splicing convention.
+#
 # Trigger scope keeps CI honest without flooding: pushes run CI only on the
-# default branch, while all other-branch validation happens via the PR. That
-# stops every work-in-progress push to a feature branch from firing a run (and
-# emailing a failure) — you get ONE run per PR sync instead of a push + a
-# pull_request run per commit. The concurrency group then cancels a superseded
-# run when you push again, so rapid iteration no longer leaves a trail of
-# completed red runs.
+# default branch; all other-branch validation happens via the PR. The
+# concurrency group cancels a superseded run when you push again.
+#
+# Ships as `.j2` so GitHub does NOT run it on the template repo itself;
+# template-init.sh renders it to `.yml` (substituting python_version) when a user
+# scaffolds a workspace.
 on:
   push:
     branches: [main, master]
@@ -29,206 +40,13 @@ concurrency:
   group: workspace-ci-${{ github.ref }}
   cancel-in-progress: true
 
-# CI for a workspace scaffolded from viva-template.
-#
-# Sequence:
-#   1. Check out the workspace (no submodules — workspace tests don't need them,
-#      and recursive init breaks when an external/* submodule contains its own
-#      orphaned gitlinks that aren't declared in its .gitmodules).
-#   2. Best-effort init of external/* submodules (one level deep, never recursive).
-#      Failures here are non-fatal — the workspace tests should run regardless.
-#   3. Set up venv + install workspace deps editably.
-#   4. Lint workspace.yaml against the JSON schema.
-#   5. Run pytest at the workspace root (if any test files exist).
-#
-# This file ships in viva-template as `.j2` so GitHub does NOT run it on the
-# template repo itself (which has no real pyproject.toml). template-init.sh
-# renders it to `.yml` when a user scaffolds a workspace.
-
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          submodules: false
-      # Fail fast if a local absolute path (file:///, /Users/, /home/) was
-      # committed into a dependency/config file — a recurring CI break when a
-      # sibling editable install leaks into pyproject.toml. Only needs the repo,
-      # so it runs right after checkout, before any venv-dependent step.
-      # Guarded on presence: an older workspace scaffolded before this script
-      # existed must skip it, not fail with "No such file or directory" (127).
-      - name: Check for leaked local paths
-        run: |
-          if [ -f scripts/check-no-local-paths.sh ]; then
-            bash scripts/check-no-local-paths.sh
-          else
-            echo "scripts/check-no-local-paths.sh not present — skipping local-path check."
-          fi
-      - name: Init external submodules (best-effort, non-recursive)
-        run: |
-          # Default `git submodule update` is non-recursive — omit --recursive
-          # to avoid descending into a sub-module's submodules (which can have
-          # orphan gitlinks like v2ecoli's .claude/worktrees/*). Failures here
-          # are tolerated — workspace tests don't strictly need every external.
-          # NOTE: --no-recursive is NOT a real flag; just omit --recursive.
-          git submodule update --init external/ 2>&1 || true
-          echo "--- external/ contents ---"
-          ls -la external/ 2>&1 || true
-      - uses: actions/setup-python@v6
-        with:
-          # Rendered from the workspace's pyproject.toml requires-python by
-          # template-init.sh (">=3.12" -> "3.12", otherwise "3.11"). A
-          # 3.12-only workspace must test on 3.12, not a hardcoded 3.11.
-          python-version: "3.12"
-      - name: Install uv
-        run: pip install uv
-      - name: Set up venv and install
-        run: |
-          uv venv .venv
-          source .venv/bin/activate
-          # A scaffolded workspace ships a root pyproject.toml (rendered from
-          # pyproject.toml.j2) with a `dev` extra, so the normal path is the
-          # editable install below. Guard it so a workspace that has diverged
-          # (e.g. no root package yet) still gets the dev tooling and a green
-          # CI run instead of `uv pip install` aborting with
-          # "does not appear to be a Python project".
-          if [ -f pyproject.toml ] || [ -f setup.py ]; then
-            uv pip install -e ".[dev]"
-          else
-            echo "No root pyproject.toml/setup.py found — installing dev tooling only."
-            uv pip install pytest
-          fi
-      - name: Check uv.lock is committed and current
-        # A committed uv.lock is what makes a workspace reproducible: every checkout, CI run and remote
-        # run (the workbench forwards the lock's framework pins to the backend) gets the same versions.
-        # Present -> it must match pyproject.toml (`uv lock --check` fails on a stale lock; refresh with
-        # `uv lock` and commit). Absent -> a warning, so a workspace scaffolded before this check keeps a
-        # green CI until it commits one (`uv lock`, then commit uv.lock).
-        run: |
-          if [ ! -f pyproject.toml ]; then
-            echo "No pyproject.toml — no lock to check."
-          elif [ -f uv.lock ]; then
-            uv lock --check
-          else
-            echo "::warning title=No committed uv.lock::This workspace has no committed uv.lock, so its dependency versions are not reproducible. Run 'uv lock' and commit uv.lock."
-          fi
-      - name: Lint workspace
-        run: |
-          source .venv/bin/activate
-          # Scaffolded workspaces ship this linter; tolerate its absence so a
-          # trimmed-down workspace doesn't fail CI on a missing script.
-          if [ -f scripts/lint-workspace.py ]; then
-            python scripts/lint-workspace.py
-          else
-            echo "No scripts/lint-workspace.py found — skipping workspace lint."
-          fi
-      - name: Check README generated tables are fresh (non-blocking)
-        run: |
-          source .venv/bin/activate
-          # README's <!-- BEGIN:composites/investigations --> tables are generated
-          # from the workspace by `vivarium-workbench gen-readme` (the same sets
-          # the dashboard shows). Adding/editing composites or investigations
-          # without re-running it leaves the tables stale.
-          #
-          # This is COSMETIC drift (the README mirrors content that also lives in
-          # the dashboard), so it is a NON-BLOCKING warning — it must not gate
-          # merges. Correctness (workspace lint + tests) still fails the build.
-          # This prevents the recurring "CI red on every content edit" churn.
-          # Refresh anytime with: vivarium-workbench gen-readme --workspace .
-          #
-          # Guard on availability so a workspace pinned to an older
-          # vivarium-workbench (before gen-readme) doesn't warn spuriously.
-          if vivarium-workbench gen-readme --help >/dev/null 2>&1; then
-            if ! vivarium-workbench gen-readme --workspace . --check; then
-              echo "::warning title=Stale README tables::README generated tables are out of date. Run 'vivarium-workbench gen-readme --workspace .' and commit to refresh them."
-            fi
-          else
-            echo "vivarium-workbench gen-readme unavailable (older pin) — skipping README freshness check."
-          fi
-      - name: Require README read-only workbench link (blocking)
-        run: |
-          # gen-readme fills a prominent link to the published read-only workbench
-          # (URL derived from the git remote). A workspace that is on GitHub but
-          # whose README has NO such link means `gen-readme` was never run after the
-          # remote was linked — a one-time, reader-facing miss (distinct from the
-          # cosmetic table drift above, which stays a non-blocking warning).
-          # This is the single BLOCKING README check: it fails until the workbench
-          # link exists, so no workspace ships without it. Refresh with:
-          #   vivarium-workbench gen-readme --workspace .
-          # Accepts the per-repo gh-pages subpath form OR any vivaworkbench.org
-          # link: the shared-shell entry (vivaworkbench.org/app/?data=... for a
-          # subpath repo, vivaworkbench.org/?ws=<repo> for a hub repo) and the
-          # <repo>.vivaworkbench.org hub bundle all count as a published link.
-          if ! grep -qiE 'github\.io/.+/(workbench|dashboard)/|vivaworkbench\.org' README.md; then
-            echo "::error title=Missing read-only workbench link::README has no published read-only workbench link. Run 'vivarium-workbench gen-readme --workspace .' (after the GitHub remote is linked) and commit the result."
-            exit 1
-          fi
-          echo "read-only workbench link present."
-          # A HUB workspace must link the vivaworkbench.org/?ws= (or
-          # <repo>.vivaworkbench.org) form. The legacy github.io/<repo>/workbench
-          # subpath 301-redirects to a dead /workbench path once the repo serves
-          # from its custom domain, so the directory card dead-ends in
-          # "Failed to load … TypeError: Load failed". A stale README (gen-readme
-          # not re-run after the hub migration) keeps the old ?data=…github.io/
-          # <repo>/workbench link and the presence check above still passes — this
-          # guard catches it. Reuse the generator's OWN hub detection
-          # (gen_readme.hub_enabled) so this gate and gen-readme can never
-          # disagree. If the import is unavailable the guard is skipped (not
-          # failed) but with a VISIBLE ::warning:: — every workspace has
-          # vivarium-workbench as a dep, so a skip means an older pin or a moved
-          # symbol, and a future refactor must not silently drop this protection.
-          # (The github.io base is URL-encoded in the ?data= form, so match both
-          # '/' and '%2F'.)
-          source .venv/bin/activate 2>/dev/null || true
-          # `|| IS_HUB=""` is load-bearing under `bash -e`: a failed import makes the
-          # command substitution exit non-zero, which would ABORT the step before the
-          # graceful `[ -z ]` skip below — so the guard must never leave it bare.
-          IS_HUB=$(python -c "from vivarium_workbench.gen_readme import hub_enabled; print(1 if hub_enabled('.') else 0)" 2>/dev/null) || IS_HUB=""
-          if [ -z "$IS_HUB" ]; then
-            echo "::warning title=Hub README check skipped::Could not import vivarium_workbench.gen_readme.hub_enabled (older pin, or the symbol moved) — the stale-hub-link guard did NOT run."
-            IS_HUB=0
-          fi
-          if [ "$IS_HUB" = "1" ] && grep -qiE 'github\.io(/|%2[fF])[^ )"]{0,100}(/|%2[fF])workbench' README.md; then
-            echo "::error title=Stale hub README link::This hub workspace's README links the github.io/<repo>/workbench subpath, which 301-redirects to a dead path under the custom domain (\"Load failed\"). Run 'vivarium-workbench gen-readme --workspace .' to emit the vivaworkbench.org/?ws= form and commit."
-            exit 1
-          fi
-      - name: Check generated workflows are fresh vs viva-template
-        run: |
-          # Every workflow scaffolded from viva-template carries a provenance
-          # stamp in its header (# >>> viva-template-provenance >>>). This step
-          # fails if viva-template's copy of a workflow has since changed and
-          # this generated copy is now STALE — the recurring "stale generated CI
-          # workflow" rot. Regenerate by re-scaffolding from viva-template, or by
-          # copying the current source from
-          #   vivarium-collective/viva-template/template/.github/workflows/
-          # The checker is stdlib-only; an unreachable upstream (network flake or
-          # an older pin) is treated as non-fatal — only real drift fails here.
-          if [ -f scripts/check-workflow-freshness.py ]; then
-            python scripts/check-workflow-freshness.py --check
-          else
-            echo "scripts/check-workflow-freshness.py not present — skipping workflow drift check."
-          fi
-      - name: Run workspace tests
-        if: hashFiles('tests/**/*.py') != ''
-        run: |
-          source .venv/bin/activate
-          pytest tests/ -v --color=yes
-
-      - name: Publish render check (no study would 404)
-        run: |
-          # The deploy job (publish-dashboard.yml) renders one read-only shell
-          # per study. If any study fails to render, the published site 404s on
-          # opening it. That guard already lives in the deploy — but the deploy
-          # runs AFTER merge, so a study-render break reaches the live site
-          # before anyone sees it. Run the SAME snapshot build here, as a
-          # required PR gate, so the break is caught before merge, testing the
-          # same published vivarium-workbench the deploy uses.
-          source .venv/bin/activate
-          if vivarium-workbench-publish --help >/dev/null 2>&1; then
-            # A non-zero exit here means "the snapshot would 404 on opening one
-            # or more studies" — fail the PR rather than the live site.
-            vivarium-workbench-publish --workspace . --out "${RUNNER_TEMP:-/tmp}/render-check"
-          else
-            echo "vivarium-workbench-publish unavailable (older pin) — skipping render check."
-          fi
+  ci:
+    uses: vivarium-collective/viva-template/.github/workflows/workspace-ci-reusable.yml@v1
+    secrets: inherit
+    with:
+      python-version: "3.12"
+      # Repos needing OS-level build deps set these (the ONLY per-repo edit);
+      # empty for the vast majority. Space-separated, e.g. "libnetcdf-dev libmpich12".
+      apt-packages: ""
+      brew-packages: ""
