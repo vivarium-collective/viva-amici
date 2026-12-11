@@ -8,7 +8,7 @@
 # re-scaffolding, or by copying the current source from
 #   vivarium-collective/viva-template/template/.github/workflows/<template>
 # template: workspace-ci.yml.j2
-# sha256: 563d3cad2b4ade32d2027d6e05142abc4e8b1b52c641e9136540110e52526a66
+# sha256: 9868322cd94ebfd884121d0074c344cbbc121c3e3e921de1a59c164286e1fc8e
 # <<< viva-template-provenance <<<
 
 name: workspace-ci
@@ -181,7 +181,10 @@ jobs:
           # (The github.io base is URL-encoded in the ?data= form, so match both
           # '/' and '%2F'.)
           source .venv/bin/activate 2>/dev/null || true
-          IS_HUB=$(python -c "from vivarium_workbench.gen_readme import hub_enabled; print(1 if hub_enabled('.') else 0)" 2>/dev/null)
+          # `|| IS_HUB=""` is load-bearing under `bash -e`: a failed import makes the
+          # command substitution exit non-zero, which would ABORT the step before the
+          # graceful `[ -z ]` skip below — so the guard must never leave it bare.
+          IS_HUB=$(python -c "from vivarium_workbench.gen_readme import hub_enabled; print(1 if hub_enabled('.') else 0)" 2>/dev/null) || IS_HUB=""
           if [ -z "$IS_HUB" ]; then
             echo "::warning title=Hub README check skipped::Could not import vivarium_workbench.gen_readme.hub_enabled (older pin, or the symbol moved) — the stale-hub-link guard did NOT run."
             IS_HUB=0
