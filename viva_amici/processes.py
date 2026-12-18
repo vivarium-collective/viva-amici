@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -78,18 +79,29 @@ def _compile_model(
         return
 
     # SBML: a filesystem path is compiled directly; an inline string is
-    # written to a temp file first.
+    # written to a temp file first. The temp file must live OUTSIDE model_dir:
+    # AMICI's sbml2amici refuses to compile into an output directory that holds
+    # any file it did not create (a stray ``model.sbml`` triggers
+    # "The directory contains files that were not created by AMICI"), so the
+    # SBML cannot sit next to the generated extension.
     from amici import SbmlImporter
 
+    tmp_sbml = None
     if os.path.isfile(source):
         sbml_path = source
     else:
-        sbml_path = str(model_dir / "model.sbml")
+        fd, sbml_path = tempfile.mkstemp(suffix=".sbml")
+        os.close(fd)
         Path(sbml_path).write_text(source, encoding="utf-8")
-    importer = SbmlImporter(sbml_path)
-    importer.sbml2amici(
-        model_name=model_id, output_dir=str(model_dir), verbose=verbose,
-    )
+        tmp_sbml = sbml_path
+    try:
+        importer = SbmlImporter(sbml_path)
+        importer.sbml2amici(
+            model_name=model_id, output_dir=str(model_dir), verbose=verbose,
+        )
+    finally:
+        if tmp_sbml is not None:
+            os.unlink(tmp_sbml)
 
 
 def _load_model(config: dict):
