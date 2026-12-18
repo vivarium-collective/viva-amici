@@ -21,7 +21,7 @@ dependencies = [
     "bigraph-schema>=0.0.60",
     "process-bigraph>=0.0.66",
     # Shared uniform-time-course / steady-state Step contract.
-    "engine-core @ git+https://github.com/vivarium-collective/engine-core.git@main",
+    "viva-engine-core>=0.2.0",
     "amici>=1.0",
     "antimony>=2.13",
     "numpy",
@@ -56,7 +56,10 @@ Upstream = "https://github.com/AMICI-dev/AMICI"
 Issues = "https://github.com/vivarium-collective/viva-amici/issues"
 
 [tool.hatch.metadata]
-# engine-core is consumed as a git dependency (not yet on PyPI).
+# viva-engine-core is consumed from PyPI (the engine-core project renamed and
+# published there as viva-engine-core; it still provides the engine_core import
+# package). Other deps may still use direct references (e.g. the dashboard extra
+# pins vivarium-workbench to git), so keep this enabled.
 allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
