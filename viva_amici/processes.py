@@ -23,6 +23,7 @@ before ``amici`` / ``antimony`` are installed; the import only fires inside
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import shutil
 import tempfile
@@ -36,6 +37,129 @@ from engine_core import SteadyStateStep, UniformTimeCourseStep
 
 def _hash_source(source: str) -> str:
     return hashlib.sha256(source.encode("utf-8")).hexdigest()[:12]
+
+
+# --------------------------------------------------------------------------- #
+# species_units (issue #22)                                                   #
+#                                                                             #
+# AMICI's state vector mixes units: a species with hasOnlySubstanceUnits=     #
+# "true" is tracked (and reported) as an AMOUNT, every other species as a     #
+# CONCENTRATION. One result therefore silently mixes the two, depending on a  #
+# per-species SBML flag the caller usually can't see, so viva-amici disagreed #
+# with viva-tellurium / viva-copasi (which hide the same inconsistency) by    #
+# the compartment volume. The ``species_units`` config key forces every       #
+# species into one unit: ``concentration`` (the default, matching the         #
+# siblings) or ``amount``. The compiled AMICI model exposes neither the flag  #
+# nor the compartment size, so both are read from the SBML with libsbml and   #
+# the conversion (amount = concentration * compartment_size) is applied to    #
+# the species values the wrappers report. Reaction fluxes and user-defined    #
+# observables are left untouched. Same key name / semantics as the            #
+# viva-tellurium (#14) and viva-copasi (#18) siblings.                        #
+# --------------------------------------------------------------------------- #
+
+SPECIES_UNITS_CONCENTRATION = "concentration"
+SPECIES_UNITS_AMOUNT = "amount"
+_VALID_SPECIES_UNITS = (SPECIES_UNITS_CONCENTRATION, SPECIES_UNITS_AMOUNT)
+
+
+def _species_units(config: dict) -> str:
+    """The configured species-output unit policy, validated loudly.
+
+    ``concentration`` (default) or ``amount``; a typo fails here rather than
+    silently reporting the wrong thing.
+    """
+    units = config.get("species_units") or SPECIES_UNITS_CONCENTRATION
+    if units not in _VALID_SPECIES_UNITS:
+        raise ValueError(
+            f"species_units={units!r} is invalid; expected one of "
+            f"{_VALID_SPECIES_UNITS}."
+        )
+    return units
+
+
+def _as_sbml_text(kind: str, source: str) -> str:
+    """Return SBML XML for a ``(kind, source)`` pair from ``_resolve_source``.
+
+    ``sbml`` sources are already SBML text; an ``antimony`` source is converted
+    to SBML (antimony is a hard dependency of the compile path anyway).
+    """
+    if kind == "sbml":
+        return source
+    import antimony
+
+    antimony.clearPreviousLoads()
+    if antimony.loadAntimonyString(source) < 0:
+        raise ValueError(f"antimony failed to parse model: {antimony.getLastError()}")
+    name = antimony.getModuleNames()[-1]
+    return antimony.getSBMLString(name)
+
+
+def _species_unit_info(kind: str, source: str) -> dict[str, tuple[bool, float]]:
+    """Map each SBML species id to ``(has_only_substance_units, compartment_size)``.
+
+    Read with libsbml so the wrappers can convert AMICI's mixed-unit state into
+    a single unit. Compartments are assumed constant (the common case, and what
+    the siblings assume); a size that is unset, non-finite or zero falls back to
+    1.0 so the conversion is a no-op rather than a divide-by-zero.
+    """
+    import libsbml
+
+    doc = libsbml.readSBMLFromString(_as_sbml_text(kind, source))
+    model = doc.getModel()
+    if model is None:
+        return {}
+
+    sizes: dict[str, float] = {}
+    for i in range(model.getNumCompartments()):
+        comp = model.getCompartment(i)
+        size = comp.getSize() if comp.isSetSize() else 1.0
+        if size is None or not math.isfinite(size) or size == 0.0:
+            size = 1.0
+        sizes[comp.getId()] = float(size)
+
+    info: dict[str, tuple[bool, float]] = {}
+    for i in range(model.getNumSpecies()):
+        sp = model.getSpecies(i)
+        info[sp.getId()] = (
+            bool(sp.getHasOnlySubstanceUnits()),
+            sizes.get(sp.getCompartment(), 1.0),
+        )
+    return info
+
+
+def _to_units(value: float, species_id: str, info: dict, units: str) -> float:
+    """Convert one AMICI-native species value into the requested ``units``.
+
+    AMICI reports substance-only species as amounts and all others as
+    concentrations; this returns a value consistent across every species.
+    Non-species columns (e.g. reaction fluxes) are left unchanged.
+    """
+    flag_size = info.get(species_id)
+    if flag_size is None:
+        return value
+    substance_only, size = flag_size
+    if units == SPECIES_UNITS_CONCENTRATION:
+        # Native substance-only value is an amount -> divide by volume.
+        return value / size if substance_only else value
+    # amount: native ordinary-species value is a concentration -> multiply.
+    return value if substance_only else value * size
+
+
+def _from_units(value: float, species_id: str, info: dict, units: str) -> float:
+    """Inverse of :func:`_to_units`: ``units`` back to the AMICI-native value.
+
+    Used by the Process to translate store values (held in ``units``) into the
+    native initial state AMICI integrates from.
+    """
+    flag_size = info.get(species_id)
+    if flag_size is None:
+        return value
+    substance_only, size = flag_size
+    if units == SPECIES_UNITS_CONCENTRATION:
+        # Store holds a concentration; native substance-only value is an amount.
+        return value * size if substance_only else value
+    # amount: store holds an amount; native ordinary value is a concentration.
+    return value if substance_only else value / size
 
 
 # --------------------------------------------------------------------------- #
@@ -172,6 +296,10 @@ _SOLVER_CONFIG_SCHEMA = {
     "atol": {"_type": "float", "_default": 1e-16},
     "max_steps": {"_type": "integer", "_default": 10000},
     "quiet_compile": {"_type": "boolean", "_default": True},
+    # Species-output units (issue #22): 'concentration' (default) or 'amount'.
+    # Hides AMICI's per-species mix of amounts (hasOnlySubstanceUnits) and
+    # concentrations; matches the viva-tellurium / viva-copasi siblings.
+    "species_units": {"_type": "string", "_default": SPECIES_UNITS_CONCENTRATION},
 }
 
 
@@ -212,6 +340,9 @@ class AmiciProcess(Process):
         self._free_param_names: list[str] = []
         self._fixed_param_names: list[str] = []
         self._obs_ids: list[str] = []
+        # {species_id: (has_only_substance_units, compartment_size)} for the
+        # species_units conversion (issue #22); filled at compile time.
+        self._species_info: dict[str, tuple[bool, float]] = {}
         # Deltas are emitted relative to the value we returned last step;
         # for observables (a derived signal) we cache the previous reading.
         self._prev_obs: dict[str, float] = {}
@@ -244,11 +375,15 @@ class AmiciProcess(Process):
 
     def initial_state(self) -> dict[str, Any]:
         self._ensure_compiled()
+        units = _species_units(self.config)
         x0 = list(self._model.get_initial_state())
         free_params = list(self._model.get_free_parameters())
         fixed_params = list(self._model.get_fixed_parameters())
         return {
-            "states": {sid: float(x0[i]) for i, sid in enumerate(self._state_ids)},
+            "states": {
+                sid: _to_units(float(x0[i]), sid, self._species_info, units)
+                for i, sid in enumerate(self._state_ids)
+            },
             "parameters": {
                 name: float(free_params[i])
                 for i, name in enumerate(self._free_param_names)
@@ -274,6 +409,9 @@ class AmiciProcess(Process):
         self._fixed_param_names = list(self._model.get_fixed_parameter_names())
         self._obs_ids = list(self._model.get_observable_ids())
         self._prev_obs = {oid: 0.0 for oid in self._obs_ids}
+        # Per-species substance-units flag + compartment size for species_units
+        # conversion (issue #22). Read from the SBML, which AMICI doesn't expose.
+        self._species_info = _species_unit_info(*_resolve_source(self.config))
         self._compiled = True
 
     # ----------------------------------------------------------------- update
@@ -283,12 +421,18 @@ class AmiciProcess(Process):
         from amici.sim.sundials import run_simulation
 
         # 1. Push upstream-driven state into the model.
+        units = _species_units(self.config)
         current_states = dict(state.get("states") or {})
         current_params = dict(state.get("parameters") or {})
         current_fixed = dict(state.get("fixed_parameters") or {})
 
+        # The store holds species in the configured `units`; AMICI integrates
+        # from its native state (amount for substance-only species, concentration
+        # otherwise), so translate back before seeding (issue #22).
         x0 = [
-            float(current_states.get(sid, 0.0))
+            _from_units(
+                float(current_states.get(sid, 0.0)), sid, self._species_info, units
+            )
             for sid in self._state_ids
         ]
         self._model.set_initial_state(x0)
@@ -318,10 +462,13 @@ class AmiciProcess(Process):
                 f"after interval={interval} from x0={x0}"
             )
 
-        # 3. Read terminal state + observables back.
+        # 3. Read terminal state + observables back. Report species in the
+        # configured `units`; the delta is taken against the store value (also in
+        # `units`) so the store lands on the correct absolute value (issue #22).
         x_final = rdata.x[-1] if rdata.x is not None else []
         new_states = {
-            sid: float(x_final[i]) for i, sid in enumerate(self._state_ids)
+            sid: _to_units(float(x_final[i]), sid, self._species_info, units)
+            for i, sid in enumerate(self._state_ids)
         }
         state_deltas = {
             sid: new_states[sid] - float(current_states.get(sid, 0.0))
@@ -364,7 +511,8 @@ class AmiciUTCStep(UniformTimeCourseStep):
     def simulate(self, model_source, time, n_points):
         from amici.sim.sundials import run_simulation
 
-        _mod, model = _load_model(self._model_config(model_source))
+        cfg = self._model_config(model_source)
+        _mod, model = _load_model(cfg)
         solver = model.create_solver()
         _configure_solver(solver, self.config)
 
@@ -381,9 +529,17 @@ class AmiciUTCStep(UniformTimeCourseStep):
                 f"over horizon={time} with n_points={n_points}"
             )
 
+        # Report every species in the configured units (issue #22): AMICI's raw
+        # state is an amount for hasOnlySubstanceUnits species, a concentration
+        # otherwise. Columns are exactly the state ids, so every column converts.
+        units = _species_units(self.config)
+        info = _species_unit_info(*_resolve_source(cfg))
         xs = rdata.x
         values = [
-            [xs[r][c] for c in range(len(state_ids))]
+            [
+                _to_units(xs[r][c], state_ids[c], info, units)
+                for c in range(len(state_ids))
+            ]
             for r in range(len(timepoints))
         ]
         return timepoints, state_ids, values
@@ -420,8 +576,14 @@ class AmiciSteadyStateStep(SteadyStateStep):
                 f"AMICI steady-state solve failed: status={int(rdata.status)}"
             )
 
+        # Report each species in the configured units (issue #22).
+        units = _species_units(self.config)
+        info = _species_unit_info(*_resolve_source(cfg))
         x_final = rdata.x[-1]
-        return {sid: x_final[i] for i, sid in enumerate(state_ids)}
+        return {
+            sid: _to_units(x_final[i], sid, info, units)
+            for i, sid in enumerate(state_ids)
+        }
 
 
 class AmiciFullReportUTCStep(UniformTimeCourseStep):
@@ -447,9 +609,8 @@ class AmiciFullReportUTCStep(UniformTimeCourseStep):
         from amici.sim.sundials import run_simulation
 
         horizon = float(time)
-        _mod, model = _load_model(
-            {"sbml_file": model_source, "antimony": "", "sbml": ""}
-        )
+        cfg = {"sbml_file": model_source, "antimony": "", "sbml": ""}
+        _mod, model = _load_model(cfg)
         solver = model.create_solver()
         _configure_solver(solver, self.config)
 
@@ -481,10 +642,17 @@ class AmiciFullReportUTCStep(UniformTimeCourseStep):
         w = getattr(rdata, "w", None)
         wnp = np.asarray(w) if w is not None else None
 
+        # Species columns are reported in the configured units (issue #22);
+        # reaction-flux columns are not species, so _to_units leaves them as-is.
+        units = _species_units(self.config)
+        info = _species_unit_info(*_resolve_source(cfg))
         columns = list(state_ids) + [rid for _, rid in flux]
         values = []
         for r in range(len(timepoints)):
-            row = [xs[r][c] for c in range(len(state_ids))]
+            row = [
+                _to_units(xs[r][c], state_ids[c], info, units)
+                for c in range(len(state_ids))
+            ]
             if wnp is not None:
                 row += [wnp[r][i] for i, _ in flux]
             values.append(row)
