@@ -8,7 +8,7 @@
 # re-scaffolding, or by copying the current source from
 #   vivarium-collective/viva-template/template/.github/workflows/<template>
 # template: workspace-ci.yml.j2
-# sha256: 9e10be08d6b6b82feda59e86082be5fb5ce017e875b2126529df36db091f3724
+# sha256: 7e742abab74a2014169a8cbcb6c943bdfded159eec3a439c658195ebaa752ea1
 # <<< viva-template-provenance <<<
 
 name: workspace-ci
@@ -45,8 +45,13 @@ jobs:
     uses: vivarium-collective/viva-template/.github/workflows/workspace-ci-reusable.yml@v1
     secrets: inherit
     with:
-      python-version: "3.12"
-      # Repos needing OS-level build deps set these (the ONLY per-repo edit);
-      # empty for the vast majority. Space-separated, e.g. "libnetcdf-dev libmpich12".
+      python-version: "3.11"
+      # Per-repo overrides (the ONLY lines a workspace edits):
+      #  - apt/brew-packages: OS-level build deps a simulator needs. Space-separated,
+      #    e.g. "libnetcdf-dev libmpich12"; empty for the vast majority.
+      #  - extras: the optional-dependency extras CI installs (`pip install -e .[<extras>]`).
+      #    Default "dev"; a workspace whose tests need engine/serve extras sets e.g.
+      #    "dev,serve,all" instead of forking the whole workflow.
       apt-packages: ""
       brew-packages: ""
+      extras: "dev"
